@@ -6,6 +6,13 @@ const vm = require("node:vm");
 
 class Element {
   constructor(tag = "div") { this.tagName = tag; this.children = []; this.handlers = {}; this.disabled = true; this.hidden = false; this._text = ""; this.styles={}; this.style={setProperty:(key,value)=>{this.styles[key]=value;}}; }
+  get classList() {
+    return { toggle: (name, enabled) => {
+      const classes = (this.className || "").split(" ").filter(value => value && value !== name);
+      if (enabled) classes.push(name);
+      this.className = classes.join(" ");
+    } };
+  }
   set textContent(text) { this._text = text; this.children = []; }
   get textContent() { return this._text; }
   replaceChildren() { this.children = []; this._text = ""; }
@@ -25,6 +32,8 @@ async function setup(networkResponse, statusOverride = {}, loginResponse = null,
   const timers = new Map();
   let timerId = 0;
   let clock = 1000;
+  const document = { getElementById: get, createElement: (tag) => new Element(tag),
+    visibilityState: "visible", addEventListener(name, callback) { this[name] = callback; } };
   const intervals = [];
   const status = { csrf: "test-csrf", configured: true, auth_mode: "account-experimental",
     authenticated: false, devices: [], video_available: false, ...statusOverride };
@@ -44,9 +53,9 @@ async function setup(networkResponse, statusOverride = {}, loginResponse = null,
     setInterval: (fn) => { intervals.push(fn); return intervals.length; },
     setTimeout: (fn, ms) => { timers.set(++timerId, { fn, ms }); return timerId; },
     clearTimeout: (id) => timers.delete(id),
-    document: { getElementById: get, createElement: (tag) => new Element(tag) } });
+    navigator: extra.__navigator, document });
   await new Promise(setImmediate);
-  return { get, calls, timers, runDelay: async (ms) => {
+  return { get, calls, timers, document, runDelay: async (ms) => {
     const entry=[...timers].find(([,timer])=>timer.ms===ms);
     assert.ok(entry, `Expected timer ${ms}`);
     timers.delete(entry[0]); await entry[1].fn();
@@ -620,4 +629,60 @@ test('chat detection changes update buttons without rebuilding or reconnecting c
   assert.match(cardButton(get,0,'Detectar pessoas').className,/selected/);
   assert.equal(descendants(get('cameras').children[0]).find(el=>el.tagName==='img'),image);
   assert.equal(calls.filter(c=>c.url==='/api/video/start').length,starts);
+});
+
+test("image clicks and slides reuse live images and skip cameras without fresh frames", async () => {
+  const status = { ...liveStatus, devices: [...liveStatus.devices, { id: "c", name: "Inativa" }] };
+  const { get, calls, runDelay, timers } = await setup(null, status, null, null, liveResponses());
+  for (const index of [0, 1]) {
+    await cardButton(get, index, "Assistir").handlers.click();
+    await runDelay(0);
+  }
+  const cards = get("cameras").children;
+  const image = descendants(cards[0]).find(el => el.tagName === "img");
+  const enlarged = () => cards.findIndex(card => card.className.includes("camera-expanded"));
+  image.onclick();
+  assert.equal(enlarged(), 0);
+  image.onclick();
+  assert.equal(enlarged(), -1);
+
+  get("slide-mode").handlers.click();
+  assert.equal(enlarged(), -1);
+  for (const index of [0, 1, -1, 0]) {
+    await runDelay(15000);
+    assert.equal(enlarged(), index);
+  }
+  get("tv-slide").handlers.click();
+  assert.equal(enlarged(), -1);
+  assert.ok(![...timers.values()].some(timer => timer.ms === 15000));
+  assert.equal(descendants(cards[0]).find(el => el.tagName === "img"), image);
+  assert.equal(calls.filter(call => call.url === "/api/video/start").length, 2);
+  assert.equal(calls.filter(call => call.url === "/api/video/stop").length, 0);
+});
+
+test("screen wake lock is reacquired on return and released by either control", async () => {
+  const locks = [];
+  const navigator = { wakeLock: { async request(type) {
+    assert.equal(type, "screen");
+    const lock = {
+      released: false,
+      addEventListener(event, callback) { this[event + "Handler"] = callback; },
+      async release() { this.released = true; this.releaseHandler(); }
+    };
+    locks.push(lock);
+    return lock;
+  } } };
+  const { get, document } = await setup(null, {}, null, null, { __navigator: navigator });
+  await get("keep-awake").handlers.click();
+  assert.equal(get("tv-awake").textContent, "Tela ativa · desligar");
+  document.visibilityState = "hidden";
+  await locks[0].release();
+  await document.visibilitychange();
+  assert.equal(locks.length, 1);
+  document.visibilityState = "visible";
+  await document.visibilitychange();
+  assert.equal(locks.length, 2);
+  get("tv-awake").handlers.click();
+  assert.equal(locks[1].released, true);
+  assert.equal(get("keep-awake").textContent, "Manter tela ativa");
 });

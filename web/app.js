@@ -6,7 +6,14 @@ let currentStatus = null;
 let focused = false;
 let focusUsesFullscreen = false;
 let expandedCamera = null;
-let expandedPrevious = null;
+let expansionUsesFullscreen = false;
+let slideTimer = null;
+let slideCamera = null;
+const shownSlides = new Set();
+let keepAwake = false;
+let wakeLock = null;
+let wakeRequest = false;
+const SLIDE_DURATION_MS = 15000;
 let mosaicLimit = 8;
 let preferenceKey = null;
 let preferenceSave = Promise.resolve();
@@ -59,6 +66,7 @@ function buttons() {
   $("refresh").disabled = busy || bulk || !auth;
   $("renew-session").disabled=busy||bulk||!auth;
   $("logout").disabled = busy || !auth;
+  for (const id of ["slide-mode", "tv-slide"]) $(id).disabled = slideTimer === null && !views.size;
   $("watch-all").disabled = busy || bulk || !ready || !currentStatus?.devices.length;
   $("stop-all").disabled = busy || (!feeds.size && !desired.size && !economy.size && !bulk);
   for (const { id, capture, watch, stop, quality, saver, detector } of cameraControls) {
@@ -201,7 +209,7 @@ function paint(id) {
   const image = feed?.image || snapshot;
   if(view.still){view.still.hidden=!snapshot||(feed?.state==='receiving'&&feed.sequence>0&&view.img.naturalWidth>0);if(snapshot&&view.still.src!==snapshot)view.still.src=snapshot;}
   const fresh = isFresh(feed);
-  view.card.className = "camera-card" + (id===expandedCamera ? " camera-expanded" : "") + (fresh ? " is-live" : errors.has(id) ? " is-error" : "");
+  view.card.className = "camera-card" + (id === (expandedCamera ?? slideCamera) ? " camera-expanded" : "") + (fresh ? " is-live" : errors.has(id) ? " is-error" : "");
   view.badge.textContent = feed ? feed.state === "paused" ? "ECONOMIA · PAUSADA" : fresh ? "● AO VIVO" : ["retrying","connecting"].includes(feed.state) ? "RECONECTANDO" : feed.state === "queued" ? "NA FILA" : feed.image ? "AGUARDANDO" : "CONECTANDO" : errors.has(id) ? "ATENÇÃO" : snapshot ? "CAPTURA" : "EM ESPERA";
   if(feed?.state==='image_still')view.badge.textContent='IMAGEM PARADA';
   view.img.hidden = !image || (!!feed?.mjpeg && !feed.sequence);
@@ -251,23 +259,20 @@ function render() {
     placeholder.append(element("strong", "", "▣"), element("p", "", "Aguardando visualização"));
     const img = oldViews.get(camera.id)?.img || element("img");
     img.alt = `Câmera ${camera.name}`;
-    img.title = "Quadro recebido inteiro, sem zoom. Se faltar uma área, compare os perfis SD original, HD e FHD com o aplicativo Yoosee.";
+    img.title = "Clique para ampliar ou voltar ao mosaico";
     img.hidden = true;
     const still=oldViews.get(camera.id)?.still || element("img","camera-still");
     still.alt=`Último quadro de ${camera.name}`;still.hidden=true;
     const overlay = element("span", "camera-overlay");
     const expand = element("button", "camera-expand", "⛶");
-    expand.title = "Ampliar câmera";
-    expand.addEventListener("click", async () => {
-      if(expandedCamera===camera.id){await closeExpanded();return;}
-      expandedCamera=camera.id;
-      expandedPrevious=qualities.get(camera.id)||"balanced";
-      // Keep the 4G source selection: enlarging must not silently increase its data use.
-      qualities.set(camera.id,expandedPrevious);
-      document.documentElement?.requestFullscreen?.().catch(()=>{});
-      if(!feeds.has(camera.id))await startOne(camera.id);else render();
+    expand.type = "button";
+    img.onclick = still.onclick = () => toggleExpanded(camera.id);
+    expand.addEventListener("click", () => {
+      const enlarged = toggleExpanded(camera.id);
+      if (enlarged && !feeds.has(camera.id) && !desired.has(camera.id) && !economy.has(camera.id)) {
+        return startOne(camera.id);
+      }
     });
-    if(expandedCamera===camera.id){expand.textContent="✕";expand.title="Voltar ao mosaico";}
     media.append(placeholder, img, still, overlay, expand);
     const caption = element("p", "camera-caption");
     const controls = element("div", "camera-controls");
@@ -303,13 +308,16 @@ function render() {
     controls.append(group,saver,detector,analysis);
     media.append(quality);
     card.append(header, media, caption, controls);
-    views.set(camera.id, { card, img, still, placeholder, badge, caption, overlay });
+    views.set(camera.id, { card, img, still, placeholder, badge, caption, overlay, expand });
     cameraControls.push({ id: camera.id, capture, watch, stop, quality, saver, detector });
     paint(camera.id);
     $("cameras").append(card);
   }
   if (devices.length && !selected.length) $("cameras").append(element("p", "hint", "Nenhuma câmera encontrada para esta busca."));
   for(const [id,old] of oldViews)if(!views.has(id)&&feeds.get(id)?.mjpeg)old.img.removeAttribute?.('src');
+  if (expandedCamera !== null && !views.has(expandedCamera)) closeExpanded();
+  if (slideCamera !== null && !views.has(slideCamera)) showSlide(null);
+  syncPresentation();
   buttons();fitMosaic();
 }
 async function readResponse(response) {
@@ -699,6 +707,109 @@ $("logout").addEventListener("click", () => { $("login").reset(); action("/api/l
 function updateFullscreenActions(){
   $("fullscreen-actions").hidden=!(focused||expandedCamera);
 }
+function syncPresentation() {
+  const visibleCamera = expandedCamera ?? slideCamera;
+  for (const [id, view] of views) {
+    const enlarged = id === visibleCamera;
+    view.card.classList.toggle("camera-expanded", enlarged);
+    view.card.inert = visibleCamera !== null && !enlarged;
+    view.expand.textContent = enlarged ? "✕" : "⛶";
+    view.expand.title = enlarged ? "Voltar ao mosaico" : "Ampliar câmera";
+    view.expand.setAttribute?.("aria-label", view.expand.title);
+  }
+  for (const id of ["slide-mode", "tv-slide"]) {
+    $(id).textContent = slideTimer === null ? "Modo slide" : "Parar slides";
+    $(id).setAttribute?.("aria-pressed", String(slideTimer !== null));
+  }
+  updateFullscreenActions();
+}
+function showSlide(id) {
+  slideCamera = id;
+  syncPresentation();
+}
+function nextSlide() {
+  const next = [...views.keys()].find(id => !shownSlides.has(id) && isFresh(feeds.get(id)));
+  if (next === undefined) {
+    shownSlides.clear();
+    showSlide(null);
+  } else {
+    shownSlides.add(next);
+    showSlide(next);
+  }
+  slideTimer = setTimeout(nextSlide, SLIDE_DURATION_MS);
+}
+function stopSlides() {
+  if (slideTimer === null) return;
+  clearTimeout(slideTimer);
+  slideTimer = null;
+  shownSlides.clear();
+  showSlide(null);
+  buttons();
+}
+function toggleSlides() {
+  if (slideTimer !== null) {
+    stopSlides();
+    return;
+  }
+  closeExpanded(false);
+  if (!focused) setFocus(true, true);
+  slideTimer = setTimeout(nextSlide, SLIDE_DURATION_MS);
+  syncPresentation();
+  buttons();
+}
+function paintWakeLock(message) {
+  for (const id of ["keep-awake", "tv-awake"]) {
+    const button = $(id);
+    button.textContent = message;
+    button.setAttribute?.("aria-pressed", String(!!wakeLock));
+  }
+}
+async function acquireWakeLock() {
+  if (!keepAwake || wakeLock || wakeRequest || document.visibilityState === "hidden") return;
+  wakeRequest = true;
+  try {
+    const lock = await globalThis.navigator.wakeLock.request("screen");
+    if (!keepAwake || document.visibilityState === "hidden" || lock.released) {
+      await lock.release();
+      return;
+    }
+    wakeLock = lock;
+    lock.addEventListener("release", () => {
+      if (wakeLock !== lock) return;
+      wakeLock = null;
+      paintWakeLock(keepAwake ? "Reativar tela ativa" : "Manter tela ativa");
+    });
+    paintWakeLock("Tela ativa · desligar");
+  } catch {
+    paintWakeLock(keepAwake ? "Reativar tela ativa" : "Manter tela ativa");
+  } finally {
+    wakeRequest = false;
+  }
+}
+function releaseWakeLock() {
+  const lock = wakeLock;
+  wakeLock = null;
+  if (lock) lock.release().catch(() => {});
+  paintWakeLock("Manter tela ativa");
+}
+function toggleWakeLock() {
+  if (wakeLock || wakeRequest) {
+    keepAwake = false;
+    releaseWakeLock();
+  } else {
+    keepAwake = true;
+    return acquireWakeLock();
+  }
+}
+for (const id of ["slide-mode", "tv-slide"]) $(id).addEventListener("click", toggleSlides);
+for (const id of ["keep-awake", "tv-awake"]) {
+  $(id).addEventListener("click", toggleWakeLock);
+  if (!globalThis.navigator?.wakeLock?.request) {
+    $(id).disabled = true;
+    $(id).textContent = "Tela ativa indisponível";
+  }
+}
+document.addEventListener?.("visibilitychange", acquireWakeLock);
 function fitMosaic(){
   if(!focused)return;
   const count=views.size;if(!count)return;
@@ -717,9 +828,10 @@ function fitMosaic(){
   $('cameras').style?.setProperty('--tv-rows',String(best.rows));
 }
 function setFocus(value,fullscreen=false) {
+  if (!value) stopSlides();
   focused = value;
   updateFullscreenActions();
-  focusUsesFullscreen=value&&fullscreen;
+  focusUsesFullscreen = value && (fullscreen || focusUsesFullscreen);
   $("dashboard").className = focused ? "focus-mode" : "";
   $("focus-mode").textContent = focused ? "⛶ Sair da visão completa" : "⛶ Visão completa";
   $("focus-mode").title='Somente imagens, nomes e estado das câmeras. Use Voltar ao menu para sair.';
@@ -729,8 +841,8 @@ function setFocus(value,fullscreen=false) {
 }
 $("focus-mode").addEventListener("click", () => setFocus(!focused,true));
 if(typeof window!=='undefined')window.addEventListener('resize',fitMosaic);
-$("tv-exit").addEventListener("click", async () => {
-  if(expandedCamera)await closeExpanded();
+$("tv-exit").addEventListener("click", () => {
+  closeExpanded(false);
   setFocus(false);
   $("focus-mode").focus?.();
 });
@@ -750,18 +862,51 @@ $("watch-all").addEventListener("click", startAll);
 $("stop-all").addEventListener("click", stopAll);
 if (typeof window !== "undefined") window.addEventListener("pagehide", () => {
   const hadFeeds = feeds.size > 0 || desired.size > 0 || bulk;
+  keepAwake = false;
+  if (globalThis.navigator?.wakeLock?.request) releaseWakeLock();
+  stopSlides();
   cancelAll();
   if (hadFeeds) post("/api/video/stop", {}, true).catch(() => {});
 });
 status().catch((error) => { $("message").textContent = error.message; });
 
-async function closeExpanded(){
-  const id=expandedCamera;if(!id)return;
-  expandedCamera=null;qualities.set(id,expandedPrevious||'balanced');expandedPrevious=null;
-  if(document.fullscreenElement)document.exitFullscreen?.().catch(()=>{});
-  render();
+function toggleExpanded(id) {
+  const wasEnlarged = (expandedCamera ?? slideCamera) === id;
+  stopSlides();
+  if (wasEnlarged) {
+    closeExpanded();
+    return false;
+  }
+  expandedCamera = id;
+  if (!document.fullscreenElement) {
+    expansionUsesFullscreen = true;
+    document.documentElement?.requestFullscreen?.().catch(() => {});
+  }
+  syncPresentation();
+  return true;
 }
-document.addEventListener?.('fullscreenchange',()=>{if(!document.fullscreenElement){if(expandedCamera)closeExpanded();if(focusUsesFullscreen)setFocus(false);}fitMosaic();});
-document.addEventListener?.('keydown',event=>{if(event.key==='Escape'){if(!$('analysis-panel').hidden){$('analysis-panel').hidden=true;return;}if(expandedCamera)closeExpanded();else if(focused)setFocus(false);}});
+function closeExpanded(exitFullscreen = true) {
+  if (expandedCamera === null) return;
+  expandedCamera = null;
+  if (exitFullscreen && expansionUsesFullscreen && document.fullscreenElement) {
+    document.exitFullscreen?.().catch(() => {});
+  }
+  expansionUsesFullscreen = false;
+  syncPresentation();
+}
+document.addEventListener?.("fullscreenchange", () => {
+  if (!document.fullscreenElement) {
+    closeExpanded();
+    if (focusUsesFullscreen) setFocus(false);
+  }
+  fitMosaic();
+});
+document.addEventListener?.("keydown", event => {
+  if (event.key !== "Escape") return;
+  if (!$("analysis-panel").hidden) $("analysis-panel").hidden = true;
+  else if (expandedCamera !== null) closeExpanded();
+  else if (slideTimer !== null) stopSlides();
+  else if (focused) setFocus(false);
+});
 
 if(typeof window!=='undefined')window.dcsClientDiagnostics=()=>({cameras:[...(currentStatus?.devices||[])].slice(0,14).map(camera=>({id:camera.id,state:feeds.get(camera.id)?.state||(desired.has(camera.id)?'retrying':'stopped'),mjpeg:!!feeds.get(camera.id)?.mjpeg,error:errors.has(camera.id),reconnecting:!!desired.get(camera.id)?.timer}))});
